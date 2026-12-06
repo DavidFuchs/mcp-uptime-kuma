@@ -149,13 +149,12 @@ describe('UptimeKumaClient - keeping the monitor maintenance flag current (#161)
       expect(monitorListRequests()).toBe(1);
     });
 
-    it('createMaintenance does not refresh, and cancels the refresh its push scheduled', async () => {
-      // A new window covers no monitors yet. Refreshing on its push could run before
-      // setMonitorMaintenance attaches them, so that call refreshes instead.
+    it("createMaintenance keeps the refresh its push scheduled, so another window's change is not lost", async () => {
+      // Window 7 ended in the same second the new window 8 was created.
       const { client, onHandlers, monitorListRequests } = await setup({
         addMaintenance: (...args) => {
           onHandlers.maintenanceList({
-            '7': { id: 7, status: 'under-maintenance' },
+            '7': { id: 7, status: 'ended' },
             '8': { id: 8, status: 'under-maintenance' },
           });
           ack(args, { ok: true, maintenanceID: 8 });
@@ -165,7 +164,59 @@ describe('UptimeKumaClient - keeping the monitor maintenance flag current (#161)
       await client.createMaintenance({ title: 'New' });
       await vi.advanceTimersByTimeAsync(5_000);
 
-      expect(monitorListRequests()).toBe(0);
+      expect(monitorListRequests()).toBe(1);
+      expect(client.getMonitor(1)?.maintenance).toBe(false);
+    });
+
+    it('createMaintenance followed by addMonitorMaintenance asks for the monitor list once', async () => {
+      const { client, onHandlers, monitorListRequests } = await setup({
+        addMaintenance: (...args) => {
+          onHandlers.maintenanceList({
+            '7': { id: 7, status: 'under-maintenance' },
+            '8': { id: 8, status: 'under-maintenance' },
+          });
+          ack(args, { ok: true, maintenanceID: 8 });
+        },
+        addMonitorMaintenance: (...args) => ack(args, { ok: true }),
+      });
+
+      await client.createMaintenance({ title: 'New' });
+      await client.setMonitorMaintenance(8, [1]);
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(monitorListRequests()).toBe(1);
+    });
+
+    it('waits for a refresh already under way, so its older answer cannot land last', async () => {
+      const pending: Array<() => void> = [];
+      const { client, onHandlers } = await setup({
+        pauseMaintenance: (...args) => ack(args, { ok: true }),
+        getMonitorList: (...args) => {
+          // The first request read the database before the write; the second after it.
+          const maintenance = pending.length === 0;
+          pending.push(() => {
+            onHandlers.monitorList({ '1': { id: 1, name: 'Web', maintenance } });
+            ack(args, { ok: true });
+          });
+        },
+      });
+
+      // A window's status changed, and its refresh is sent but not yet answered.
+      onHandlers.maintenanceList({ '7': { id: 7, status: 'scheduled' } });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(pending).toHaveLength(1);
+
+      const write = client.pauseMaintenance(7);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(1);
+
+      pending[0]();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending).toHaveLength(2);
+      pending[1]();
+      await write;
+
+      expect(client.getMonitor(1)?.maintenance).toBe(false);
     });
   });
 

@@ -298,6 +298,8 @@ export class UptimeKumaClient {
   private loginMaintenanceListPending = false;
   private monitorListRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private windowEndTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The last monitor list refresh asked for; each one waits for the one before. Never rejects. */
+  private monitorListRefreshQueue: Promise<void> = Promise.resolve();
   private statusPageListCache: { [slug: string]: StatusPage } = {};
   private dockerHostListCache: DockerHost[] = [];
   private proxyListCache: KumaProxy[] = [];
@@ -1211,7 +1213,15 @@ export class UptimeKumaClient {
   async refreshMonitorList(): Promise<void> {
     // A refresh scheduled by an earlier push is covered by this one.
     this.cancelMonitorListRefresh();
-    await this.readBack('getMonitorList', [], 'the monitor list');
+    // One already under way may have read the database before the change that led to this one.
+    // Asking only after it has answered means this answer is the one left in the cache.
+    const previous = this.monitorListRefreshQueue;
+    const refresh = (async () => {
+      await previous;
+      await this.readBack('getMonitorList', [], 'the monitor list');
+    })();
+    this.monitorListRefreshQueue = refresh.catch(() => undefined);
+    await refresh;
   }
 
   /** refreshMonitorList() for callers that must not fail because of it. */
@@ -1698,10 +1708,9 @@ export class UptimeKumaClient {
       'Failed to create maintenance window'
     );
     this.safeLog('info', `Successfully created maintenance window (ID: ${response.maintenanceID})`);
-    // A new window covers no monitors yet, so no monitor's maintenance flag has changed. The
-    // refresh its push scheduled could run before setMonitorMaintenance attaches them, and that
-    // call refreshes anyway.
-    this.cancelMonitorListRefresh();
+    // No refresh of its own: a new window covers no monitors yet. Its push still schedules one,
+    // which is left alone because it may also carry another window's change of status. When
+    // setMonitorMaintenance follows, its refresh takes the place of the scheduled one.
     return response;
   }
 
