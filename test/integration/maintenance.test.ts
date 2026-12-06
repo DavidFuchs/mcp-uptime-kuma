@@ -10,6 +10,7 @@ import { UptimeKumaClient } from '../../src/uptime-kuma-client.js';
  *
  * Issue coverage:
  * - #37: dateRange allows null in recurring maintenance windows
+ * - #161: monitor maintenance flag stays current as windows change and end
  */
 
 async function listWindows(client: Client): Promise<any[]> {
@@ -46,6 +47,57 @@ async function createPushMonitor(client: Client, name: string): Promise<number> 
   })) as CallToolResult;
   return extractID(result, 'createMonitor', 'monitorID');
 }
+
+/**
+ * A monitor's `maintenance` flag as getMonitorSummary, its maintenance filter and getMonitor
+ * report it. Throws when they disagree, since all three read the same cache.
+ */
+async function maintenanceFlag(client: Client, monitorID: number): Promise<boolean> {
+  const summary = JSON.parse(
+    extractText(
+      (await client.callTool({ name: 'getMonitorSummary', arguments: {} })) as CallToolResult,
+      'getMonitorSummary'
+    )
+  );
+  const summaries: any[] = Array.isArray(summary) ? summary : summary.summaries;
+  const fromSummary = summaries.find((s) => s.id === monitorID)?.maintenance === true;
+
+  const filtered = JSON.parse(
+    extractText(
+      (await client.callTool({ name: 'getMonitorSummary', arguments: { maintenance: true } })) as CallToolResult,
+      'getMonitorSummary'
+    )
+  );
+  const inFilter = (Array.isArray(filtered) ? filtered : filtered.summaries).some((s: any) => s.id === monitorID);
+
+  const monitor = JSON.parse(
+    extractText(
+      (await client.callTool({
+        name: 'getMonitor',
+        arguments: { monitorID, fields: 'maintenance' },
+      })) as CallToolResult,
+      'getMonitor'
+    )
+  );
+  const fromGetMonitor = (monitor.monitor ?? monitor).maintenance === true;
+
+  if (fromSummary !== inFilter || fromSummary !== fromGetMonitor) {
+    throw new Error(
+      `Monitor ${monitorID} maintenance disagrees: summary ${fromSummary}, filter ${inFilter}, getMonitor ${fromGetMonitor}`
+    );
+  }
+  return fromSummary;
+}
+
+async function expectMaintenanceFlag(client: Client, monitorID: number, wanted: boolean, after: string) {
+  const actual = await maintenanceFlag(client, monitorID);
+  if (actual !== wanted) {
+    throw new Error(`After ${after}, monitor ${monitorID} reports maintenance: ${actual}, expected ${wanted}`);
+  }
+}
+
+/** "YYYY-MM-DDTHH:mm:ss" in UTC, the local-time form dateRange takes, for a window in UTC. */
+const utcWallTime = (ms: number) => new Date(ms).toISOString().slice(0, 19);
 
 const sameIDs = (a: number[], b: number[]) =>
   JSON.stringify([...a].sort((x, y) => x - y)) === JSON.stringify([...b].sort((x, y) => x - y));
@@ -262,6 +314,114 @@ export const maintenanceTests: Array<{ name: string; fn: TestFn }> = [
         for (const monitorID of [monitorA, monitorB, monitorC]) {
           await client.callTool({ name: 'deleteMonitor', arguments: { monitorID } });
         }
+      }
+    },
+  },
+  // #161: Uptime Kuma computes a monitor's `maintenance` flag only when it builds the monitor
+  // list, and does not send that list when a window starts, ends or changes. These tests must
+  // not log in to Kuma a second time while they run: every login of the same user sends the
+  // MCP a fresh list, which hides the bug.
+  {
+    name: '#161: monitor maintenance flag follows create, pause, resume, monitor changes and delete',
+    fn: async ({ client }) => {
+      const monitorID = await createPushMonitor(client, 'Integration Test - Maint Flag');
+      let maintenanceID: number | undefined;
+
+      try {
+        await expectMaintenanceFlag(client, monitorID, false, 'creating the monitor');
+
+        const createResult = (await client.callTool({
+          name: 'createMaintenanceWindow',
+          arguments: {
+            title: 'Integration Test - Maint Flag',
+            strategy: 'manual',
+            active: true,
+            monitorIDs: [monitorID],
+          },
+        })) as CallToolResult;
+        maintenanceID = extractID(createResult, 'createMaintenanceWindow', 'maintenanceID');
+        await expectMaintenanceFlag(client, monitorID, true, 'creating an active window covering it');
+        console.log('  ✓ maintenance: true right after createMaintenanceWindow');
+
+        extractText(
+          (await client.callTool({
+            name: 'setMaintenanceWindowActive',
+            arguments: { maintenanceID, active: false },
+          })) as CallToolResult,
+          'setMaintenanceWindowActive'
+        );
+        await expectMaintenanceFlag(client, monitorID, false, 'switching the window off');
+
+        extractText(
+          (await client.callTool({
+            name: 'setMaintenanceWindowActive',
+            arguments: { maintenanceID, active: true },
+          })) as CallToolResult,
+          'setMaintenanceWindowActive'
+        );
+        await expectMaintenanceFlag(client, monitorID, true, 'switching the window back on');
+        console.log('  ✓ maintenance flag follows setMaintenanceWindowActive off / on');
+
+        extractText(
+          (await client.callTool({
+            name: 'updateMaintenanceWindow',
+            arguments: { maintenanceID, monitorIDs: [] },
+          })) as CallToolResult,
+          'updateMaintenanceWindow'
+        );
+        await expectMaintenanceFlag(client, monitorID, false, 'detaching it from the window');
+
+        extractText(
+          (await client.callTool({
+            name: 'updateMaintenanceWindow',
+            arguments: { maintenanceID, monitorIDs: [monitorID] },
+          })) as CallToolResult,
+          'updateMaintenanceWindow'
+        );
+        await expectMaintenanceFlag(client, monitorID, true, 'attaching it to the window again');
+        console.log('  ✓ maintenance flag follows updateMaintenanceWindow monitorIDs');
+
+        await deleteWindow(client, maintenanceID);
+        maintenanceID = undefined;
+        await expectMaintenanceFlag(client, monitorID, false, 'deleting the window');
+        console.log('  ✓ maintenance: false right after deleteMaintenanceWindow');
+      } finally {
+        if (maintenanceID !== undefined) await deleteWindow(client, maintenanceID);
+        await client.callTool({ name: 'deleteMonitor', arguments: { monitorID } });
+      }
+    },
+  },
+  {
+    name: '#161: monitor maintenance flag clears when a single window ends',
+    fn: async ({ client }) => {
+      // Uptime Kuma sends nothing when a single window ends, so this relies on the MCP's own timer.
+      const monitorID = await createPushMonitor(client, 'Integration Test - Maint Single End');
+      let maintenanceID: number | undefined;
+
+      try {
+        const now = Date.now();
+        const end = now + 20_000;
+        const createResult = (await client.callTool({
+          name: 'createMaintenanceWindow',
+          arguments: {
+            title: 'Integration Test - Single Ending',
+            strategy: 'single',
+            timezone: 'UTC',
+            dateRange: [utcWallTime(now - 60_000), utcWallTime(end)],
+            active: true,
+            monitorIDs: [monitorID],
+          },
+        })) as CallToolResult;
+        maintenanceID = extractID(createResult, 'createMaintenanceWindow', 'maintenanceID');
+        await expectMaintenanceFlag(client, monitorID, true, 'creating a running single window covering it');
+
+        // The timer fires a second after the end; allow for Kuma's answer and the refresh.
+        await new Promise((resolve) => setTimeout(resolve, end - Date.now() + 5_000));
+        await expectMaintenanceFlag(client, monitorID, false, 'the single window ended');
+        console.log('  ✓ maintenance: false once a single window ends, with no write in between');
+      } finally {
+        if (maintenanceID !== undefined) await deleteWindow(client, maintenanceID);
+        await client.callTool({ name: 'deleteMonitor', arguments: { monitorID } });
       }
     },
   },
