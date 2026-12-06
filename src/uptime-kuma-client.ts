@@ -51,6 +51,26 @@ const ACK_TIMEOUT_MS = 30_000;
 const SLOW_TASK_TIMEOUT_MS = 10 * 60_000;
 
 /**
+ * How long a `maintenanceList` push waits before the monitor list is asked for again, so that a
+ * burst of pushes costs one rebuild. Uptime Kuma rebuilds the whole list for every request and
+ * sends it to every open dashboard of the user.
+ */
+const MONITOR_LIST_REFRESH_DEBOUNCE_MS = 1_000;
+
+/** How long after a single window's end the maintenance list is asked for again. */
+const WINDOW_END_GRACE_MS = 1_000;
+
+/**
+ * When Uptime Kuma still reports a single window running after the end worked out here, how
+ * long until it is asked again. The offset Kuma sends is its timezone's offset today, so the
+ * end worked out from it is off by any DST change in between.
+ */
+const WINDOW_END_RECHECK_MS = 60_000;
+
+/** The longest a single window's end timer waits before it re-checks: under setTimeout's limit. */
+const WINDOW_END_MAX_WAIT_MS = 24 * 60 * 60_000;
+
+/**
  * Every event Uptime Kuma pushes that a cache is filled from. Listed once so that the
  * listeners added at login and the ones removed again cannot drift apart.
  */
@@ -274,6 +294,12 @@ export class UptimeKumaClient {
   private notificationListCache: { [id: string]: Notification } = {};
   private tagListCache: Array<{ id: number; name: string; color: string }> = [];
   private maintenanceListCache: { [id: string]: Maintenance } = {};
+  /** Set by login(): the maintenanceList push that follows login needs no monitor list refresh. */
+  private loginMaintenanceListPending = false;
+  private monitorListRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private windowEndTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The last monitor list refresh asked for; each one waits for the one before. Never rejects. */
+  private monitorListRefreshQueue: Promise<void> = Promise.resolve();
   private statusPageListCache: { [slug: string]: StatusPage } = {};
   private dockerHostListCache: DockerHost[] = [];
   private proxyListCache: KumaProxy[] = [];
@@ -543,6 +569,8 @@ export class UptimeKumaClient {
       this.socket.disconnect();
       this.socket = null;
     }
+    this.cancelMonitorListRefresh();
+    this.clearWindowEndTimer();
 
     // Clear the caches
     this.monitorListCache = {};
@@ -586,6 +614,9 @@ export class UptimeKumaClient {
       // Set up listeners for monitor list and heartbeat updates before login. Any left by an
       // earlier login on this socket go first, so there is one per event however often we log in.
       this.removeDataListeners();
+      // afterLogin sends the monitor list before the maintenance list, so the monitor
+      // maintenance flags that come with this login are already current.
+      this.loginMaintenanceListPending = true;
       this.setupMonitorListListeners();
       this.setupHeartbeatListeners();
       this.setupUptimeListeners();
@@ -1131,8 +1162,127 @@ export class UptimeKumaClient {
     if (!this.socket) return;
     this.socket.on('maintenanceList', (maintenanceList: { [id: string]: Maintenance }) => {
       this.safeLog('debug', `Received maintenanceList with ${Object.keys(maintenanceList).length} windows`);
+      const previous = this.maintenanceListCache;
       this.maintenanceListCache = maintenanceList;
+
+      if (this.loginMaintenanceListPending) {
+        this.loginMaintenanceListPending = false;
+      } else if (UptimeKumaClient.windowStatuses(previous) !== UptimeKumaClient.windowStatuses(maintenanceList)) {
+        this.scheduleMonitorListRefresh();
+      }
+      this.armWindowEndTimer();
     });
+  }
+
+  /**
+   * Which windows there are and where each one stands, as a string to compare. A monitor's
+   * `maintenance` flag can only have changed when this has.
+   */
+  private static windowStatuses(list: { [id: string]: Maintenance }): string {
+    return Object.values(list)
+      .map((w) => `${w.id}:${w.status}`)
+      .sort()
+      .join(',');
+  }
+
+  /**
+   * Ask for the monitor list again a moment from now (issue #161).
+   *
+   * Uptime Kuma computes each monitor's `maintenance` flag only when it builds the monitor
+   * list, and does not send that list when a maintenance window starts, ends or changes. Its
+   * own web UI asks for the list again after such a change; so does this.
+   */
+  private scheduleMonitorListRefresh(): void {
+    this.cancelMonitorListRefresh();
+    this.monitorListRefreshTimer = setTimeout(() => {
+      this.monitorListRefreshTimer = null;
+      void this.refreshMonitorListQuietly();
+    }, MONITOR_LIST_REFRESH_DEBOUNCE_MS);
+    this.monitorListRefreshTimer.unref?.();
+  }
+
+  private cancelMonitorListRefresh(): void {
+    if (this.monitorListRefreshTimer) clearTimeout(this.monitorListRefreshTimer);
+    this.monitorListRefreshTimer = null;
+  }
+
+  /**
+   * Ask Uptime Kuma for the monitor list again. Its getMonitorList handler pushes a fresh
+   * `monitorList` event before it acknowledges, so the cache is current when this resolves.
+   */
+  async refreshMonitorList(): Promise<void> {
+    // A refresh scheduled by an earlier push is covered by this one.
+    this.cancelMonitorListRefresh();
+    // One already under way may have read the database before the change that led to this one.
+    // Asking only after it has answered means this answer is the one left in the cache.
+    const previous = this.monitorListRefreshQueue;
+    const refresh = (async () => {
+      await previous;
+      await this.readBack('getMonitorList', [], 'the monitor list');
+    })();
+    this.monitorListRefreshQueue = refresh.catch(() => undefined);
+    await refresh;
+  }
+
+  /** refreshMonitorList() for callers that must not fail because of it. */
+  private async refreshMonitorListQuietly(): Promise<void> {
+    try {
+      await this.refreshMonitorList();
+    } catch (error) {
+      const m = error instanceof Error ? error.message : String(error);
+      this.safeLog('warning', `Could not refresh the monitor list after a maintenance change: ${m}`);
+    }
+  }
+
+  /**
+   * Uptime Kuma sends nothing when a single window ends; it only reports `ended` the next time
+   * it is asked. So when one is running, ask for the maintenance list again once it should have
+   * ended. The push that answers changes the window's status, which refreshes the monitor list.
+   */
+  private armWindowEndTimer(): void {
+    this.clearWindowEndTimer();
+
+    const now = Date.now();
+    let soonest: number | null = null;
+    for (const window of Object.values(this.maintenanceListCache)) {
+      const end = UptimeKumaClient.singleWindowEnd(window);
+      if (end === null) continue;
+      // Still reported running after its end: the offset was off. Check again shortly.
+      const wait = end > now ? end - now + WINDOW_END_GRACE_MS : WINDOW_END_RECHECK_MS;
+      soonest = soonest === null ? wait : Math.min(soonest, wait);
+    }
+    if (soonest === null) return;
+
+    this.windowEndTimer = setTimeout(
+      () => {
+        this.windowEndTimer = null;
+        this.refreshMaintenanceList().catch((error: unknown) => {
+          const m = error instanceof Error ? error.message : String(error);
+          this.safeLog('warning', `Could not refresh the maintenance list at the end of a window: ${m}`);
+        });
+      },
+      Math.min(soonest, WINDOW_END_MAX_WAIT_MS)
+    );
+    this.windowEndTimer.unref?.();
+  }
+
+  private clearWindowEndTimer(): void {
+    if (this.windowEndTimer) clearTimeout(this.windowEndTimer);
+    this.windowEndTimer = null;
+  }
+
+  /**
+   * When a running single window ends, in ms since the epoch, or null when the window is not a
+   * running single window or its end cannot be read. Kuma sends the end as wall time in the
+   * window's timezone ("YYYY-MM-DD HH:mm:ss") and that timezone's offset as `timezoneOffset`.
+   */
+  private static singleWindowEnd(window: Maintenance): number | null {
+    if (window.strategy !== 'single' || window.status !== 'under-maintenance') return null;
+    const slot = (window.timeslotList as Array<{ endDate?: unknown }> | undefined)?.[0];
+    const offset = window.timezoneOffset;
+    if (typeof slot?.endDate !== 'string' || typeof offset !== 'string') return null;
+    const end = Date.parse(`${slot.endDate.trim().replace(' ', 'T')}${offset}`);
+    return Number.isNaN(end) ? null : end;
   }
 
   private setupStatusPageListListeners(): void {
@@ -1558,6 +1708,9 @@ export class UptimeKumaClient {
       'Failed to create maintenance window'
     );
     this.safeLog('info', `Successfully created maintenance window (ID: ${response.maintenanceID})`);
+    // No refresh of its own: a new window covers no monitors yet. Its push still schedules one,
+    // which is left alone because it may also carry another window's change of status. When
+    // setMonitorMaintenance follows, its refresh takes the place of the scheduled one.
     return response;
   }
 
@@ -1578,6 +1731,7 @@ export class UptimeKumaClient {
       `Failed to update maintenance window ${maintenanceData.id}`
     );
     this.safeLog('info', `Successfully updated maintenance window ${maintenanceData.id}`);
+    await this.refreshMonitorListQuietly();
     return response;
   }
 
@@ -1637,6 +1791,8 @@ export class UptimeKumaClient {
       `Failed to set monitors on maintenance window ${maintenanceID}`
     );
     this.safeLog('info', `Set ${monitorIDs.length} monitor(s) on maintenance window ${maintenanceID}`);
+    // Uptime Kuma's addMonitorMaintenance pushes nothing at all.
+    await this.refreshMonitorListQuietly();
     return response;
   }
 
@@ -1691,6 +1847,7 @@ export class UptimeKumaClient {
       `Failed to ${verb} maintenance window ${maintenanceID}`
     );
     this.safeLog('info', `Successfully ran ${verb} on maintenance window ${maintenanceID}`);
+    await this.refreshMonitorListQuietly();
     return response;
   }
 

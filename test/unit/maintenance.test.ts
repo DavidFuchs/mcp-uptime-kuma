@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { UptimeKumaClient } from '../../src/uptime-kuma-client.js';
 import { createMockSocket, createDisconnectedSocket, injectSocket, injectMaintenanceListCache } from './helpers.js';
 
+/** Answers the monitor list refresh that follows a maintenance write (issue #161). */
+const ackMonitorList = (callback: unknown) => (callback as (res: unknown) => void)({ ok: true });
+
 describe('UptimeKumaClient - Maintenance Operations', () => {
   let client: UptimeKumaClient;
 
@@ -63,6 +66,7 @@ describe('UptimeKumaClient - Maintenance Operations', () => {
   describe('editMaintenance', () => {
     it('emits editMaintenance with the full object', async () => {
       const { socket } = createMockSocket({
+        getMonitorList: ackMonitorList,
         editMaintenance: (data, callback) => {
           expect(data).toEqual({ id: 4, title: 'Renamed', strategy: 'manual', active: true, dateRange: [] });
           (callback as (res: unknown) => void)({ ok: true, msg: 'Saved.', maintenanceID: 4 });
@@ -152,6 +156,7 @@ describe('UptimeKumaClient - Maintenance Operations', () => {
 
     it('sends monitors as [{id}], the shape addMonitorMaintenance reads', async () => {
       const { socket } = createMockSocket({
+        getMonitorList: ackMonitorList,
         addMonitorMaintenance: (id, monitors, callback) => {
           expect(id).toBe(4);
           expect(monitors).toEqual([{ id: 3 }, { id: 9 }]);
@@ -182,6 +187,7 @@ describe('UptimeKumaClient - Maintenance Operations', () => {
   ] as const)('%s', (event, call) => {
     it(`emits ${event} with the ID`, async () => {
       const { socket } = createMockSocket({
+        getMonitorList: ackMonitorList,
         [event]: (id, callback) => {
           expect(id).toBe(4);
           (callback as (res: unknown) => void)({ ok: true, msg: 'ok' });
